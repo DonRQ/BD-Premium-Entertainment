@@ -7,13 +7,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 # ============================================================
-# B&D PREMIUM ENTERTAINMENT - EPG MULTI-SOURCE UPDATER
+# B&D PREMIUM ENTERTAINMENT - MULTI-SOURCE EPG UPDATER
 # ============================================================
 
 PLAYLIST = Path("BD_Premium_Entertainment_Final.m3u")
 
 BASE_URL = "https://epgshare01.online/epgshare01/"
 
+# Priority: Canada, USA, US locals, US sports, then international.
 SOURCES = [
     ("Canada", BASE_URL + "epg_ripper_CA2.xml.gz"),
     ("USA", BASE_URL + "epg_ripper_US2.xml.gz"),
@@ -24,6 +25,7 @@ SOURCES = [
     ("New Zealand", BASE_URL + "epg_ripper_NZ1.xml.gz"),
 ]
 
+# Existing B&D guide remains the fallback.
 BASELINE_URL = (
     "https://raw.githubusercontent.com/DonRQ/BD-Premium-Entertainment/"
     "main/BD_Premium_Entertainment_Final_EPG_Enhanced.xml.gz"
@@ -56,6 +58,7 @@ def download(url, destination, minimum_size=1000):
             f"Source file is unexpectedly small: {url}"
         )
 
+    # Verify gzip integrity.
     with gzip.open(destination, "rb") as test:
         test.read(1)
 
@@ -144,6 +147,8 @@ def write_records(path, output, selected_ids, record_type):
                     channel_id = element.get("channel")
 
                 if channel_id in selected_ids:
+
+                    # Write each channel definition once.
                     if record_type == "channel":
                         if channel_id not in seen_channels:
                             output.write(
@@ -155,6 +160,8 @@ def write_records(path, output, selected_ids, record_type):
                             output.write(b"\n")
                             seen_channels.add(channel_id)
                             written += 1
+
+                    # Preserve all programmes for selected channels.
                     else:
                         output.write(
                             ET.tostring(
@@ -197,9 +204,10 @@ def main():
     try:
         # 1. Read playlist channel IDs.
         wanted = get_playlist_ids()
+
         print(f"Playlist channel IDs: {len(wanted)}")
 
-        # 2. Download and inspect live EPG sources.
+        # 2. Download and inspect all live sources.
         for index, (name, url) in enumerate(
             SOURCES, start=1
         ):
@@ -214,6 +222,7 @@ def main():
                     scan_source(source_file, wanted)
                 )
 
+                # Require both channel definition and schedule.
                 usable = channels & programmes
 
                 source_files.append({
@@ -249,7 +258,7 @@ def main():
                 "All live EPG sources failed."
             )
 
-        # 3. Download existing B&D guide as fallback.
+        # 3. Download the existing B&D guide.
         download(
             BASELINE_URL,
             baseline_file,
@@ -265,7 +274,7 @@ def main():
 
         baseline_usable = base_channels & base_programmes
 
-        # 4. Assign each channel to the first usable source.
+        # 4. Assign each channel to its first usable source.
         source_selections = []
         assigned = set()
 
@@ -278,6 +287,7 @@ def main():
 
             assigned.update(selected)
 
+        # Existing B&D guide covers all remaining channels.
         fallback_ids = wanted - assigned
 
         if not fallback_ids.issubset(baseline_usable):
@@ -302,11 +312,13 @@ def main():
 
         # 5. Build a temporary EPG.
         with gzip.open(temporary_file, "wb") as output:
+
             output.write(
                 b'<?xml version="1.0" encoding="UTF-8"?>\n'
                 b"<tv>\n"
             )
 
+            # Channel definitions first.
             for source, selected in source_selections:
                 if selected:
                     write_records(
@@ -323,6 +335,7 @@ def main():
                 "channel"
             )
 
+            # Programme schedules second.
             for source, selected in source_selections:
                 if selected:
                     write_records(
@@ -341,7 +354,7 @@ def main():
 
             output.write(b"</tv>\n")
 
-        # 6. Validate the completed guide.
+        # 6. Validate the complete temporary guide.
         (
             final_channels,
             final_programmes,
@@ -389,14 +402,12 @@ def main():
             "VALIDATION: PASSED",
         ]
 
-        report_text = "\n".join(report) + "\n"
-
         REPORT.write_text(
-            report_text,
+            "\n".join(report) + "\n",
             encoding="utf-8"
         )
 
-        print(report_text)
+        print(REPORT.read_text(encoding="utf-8"))
 
     finally:
         baseline_file.unlink(missing_ok=True)
