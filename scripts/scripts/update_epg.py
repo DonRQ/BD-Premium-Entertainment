@@ -1,5 +1,7 @@
+
 import gzip
 import re
+import time
 import urllib.request
 import xml.etree.ElementTree as ET
 from collections import defaultdict
@@ -9,7 +11,7 @@ from html import unescape
 
 # ============================================================
 # B&D PREMIUM ENTERTAINMENT
-# MULTI-SOURCE EPG UPDATER - MATCHING VERSION 3
+# MULTI-SOURCE EPG UPDATER - MATCHING VERSION 4
 # ============================================================
 
 PLAYLIST = Path("BD_Premium_Entertainment_Final.m3u")
@@ -45,26 +47,53 @@ def normalize(value):
 
 
 def download(url, destination, minimum_size=1000):
-    request = urllib.request.Request(
-        url,
-        headers={"User-Agent": "BD-Premium-Entertainment-EPG/7.0"}
+    last_error = None
+
+    for attempt in range(1, 6):
+        try:
+            request = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": "BD-Premium-Entertainment-EPG/7.0"
+                }
+            )
+
+            print(f"Downloading: {url} (attempt {attempt}/5)")
+
+            with urllib.request.urlopen(request, timeout=600) as response:
+                with destination.open("wb") as target:
+                    while True:
+                        chunk = response.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        target.write(chunk)
+
+            if destination.stat().st_size < minimum_size:
+                raise RuntimeError(
+                    f"Source file is unexpectedly small: {url}"
+                )
+
+            with gzip.open(destination, "rb") as test:
+                test.read(1)
+
+            print(f"Download successful: {url}")
+            return
+
+        except Exception as error:
+            last_error = error
+            destination.unlink(missing_ok=True)
+
+            print(f"Download attempt {attempt} failed: {error}")
+
+            if attempt < 5:
+                delay = attempt * 15
+                print(f"Retrying in {delay} seconds...")
+                time.sleep(delay)
+
+    raise RuntimeError(
+        f"Download failed after 5 attempts: {url}. "
+        f"Last error: {last_error}"
     )
-
-    print(f"Downloading: {url}")
-
-    with urllib.request.urlopen(request, timeout=600) as response:
-        with destination.open("wb") as target:
-            while True:
-                chunk = response.read(1024 * 1024)
-                if not chunk:
-                    break
-                target.write(chunk)
-
-    if destination.stat().st_size < minimum_size:
-        raise RuntimeError(f"Source file is unexpectedly small: {url}")
-
-    with gzip.open(destination, "rb") as test:
-        test.read(1)
 
 
 def read_playlist():
