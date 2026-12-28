@@ -27,7 +27,7 @@ jobs:
           python-version: "3.12"
 
       - name: Refresh and validate EPG
-        run: python scripts/update_epg.py
+        run: python scripts/scripts/update_epg.py
 
       - name: Upload refreshed EPG
         if: success()
