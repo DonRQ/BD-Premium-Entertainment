@@ -1,0 +1,40 @@
+name: B&D EPG Refresh
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 2,8,14,20 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bd-epg-refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Refresh and validate EPG
+        run: python scripts/update_epg.py
+
+      - name: Upload refreshed EPG
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: BD-Premium-Entertainment-EPG
+          path: |
+            dist/BD_Premium_Entertainment_EPG.xml.gz
+            dist/epg-update-report.txt
+          retention-days: 7
