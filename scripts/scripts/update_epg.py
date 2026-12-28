@@ -11,22 +11,43 @@ from html import unescape
 
 # ============================================================
 # B&D PREMIUM ENTERTAINMENT
-# MULTI-SOURCE EPG UPDATER - MATCHING VERSION 4
+# MULTI-SOURCE EPG UPDATER - MATCHING VERSION 5
 # ============================================================
 
 PLAYLIST = Path("BD_Premium_Entertainment_Final.m3u")
 BASE_URL = "https://epgshare01.online/epgshare01/"
 
-# Earlier sources have priority. ALL_SOURCES is the final catch-all.
+# Sources are processed in priority order.
+# Once a playlist channel is assigned, later sources cannot replace it.
 SOURCES = [
+    # Country-specific sources
     ("Canada", BASE_URL + "epg_ripper_CA2.xml.gz"),
     ("USA", BASE_URL + "epg_ripper_US2.xml.gz"),
+
+    # Specialist US coverage
     ("US Locals", BASE_URL + "epg_ripper_US_LOCALS1.xml.gz"),
     ("US Sports", BASE_URL + "epg_ripper_US_SPORTS1.xml.gz"),
+    ("SSPORTPLUS", BASE_URL + "epg_ripper_SSPORTPLUS1.xml.gz"),
+    ("THESPORTPLUS", BASE_URL + "epg_ripper_THESPORTPLUS1.xml.gz"),
+    ("FanDuel", BASE_URL + "epg_ripper_FANDUEL1.xml.gz"),
+    ("Sportklub", BASE_URL + "epg_ripper_SPORTKLUB1.xml.gz"),
+
+    # Additional country coverage
     ("UK", BASE_URL + "epg_ripper_UK1.xml.gz"),
+    ("Ireland", BASE_URL + "epg_ripper_IE1.xml.gz"),
     ("Australia", BASE_URL + "epg_ripper_AU1.xml.gz"),
     ("New Zealand", BASE_URL + "epg_ripper_NZ1.xml.gz"),
+
+    # Entertainment sources
+    ("MusicBox", BASE_URL + "epg_ripper_MUSICBOX1.xml.gz"),
+    ("Plex", BASE_URL + "epg_ripper_PLEX1.xml.gz"),
+
+    # Catch-all source
     ("All Sources", BASE_URL + "epg_ripper_ALL_SOURCES1.xml.gz"),
+
+    # Dummy schedules must remain last resort
+    ("Dummy Channels (last resort)",
+     BASE_URL + "epg_ripper_DUMMY_CHANNELS.xml.gz"),
 ]
 
 BASELINE_URL = (
@@ -54,7 +75,7 @@ def download(url, destination, minimum_size=1000):
             request = urllib.request.Request(
                 url,
                 headers={
-                    "User-Agent": "BD-Premium-Entertainment-EPG/7.0"
+                    "User-Agent": "BD-Premium-Entertainment-EPG/8.0"
                 }
             )
 
@@ -235,6 +256,7 @@ def build_source_mapping(
 
     for target_id, options in by_target.items():
         best_priority = min(priority[method] for _, method in options)
+
         best = [
             (source_id, method)
             for source_id, method in options
@@ -473,7 +495,7 @@ def main():
                 "Final channel count does not match playlist."
             )
 
-        # Replace the existing output only after validation succeeds.
+        # Replace existing output only after validation succeeds.
         temporary_file.replace(OUTPUT)
 
         report = [
