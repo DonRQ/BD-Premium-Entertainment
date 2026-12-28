@@ -6,14 +6,18 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 
+# ============================================================
+# B&D PREMIUM ENTERTAINMENT - EPG MULTI-SOURCE UPDATER
+# ============================================================
+
 PLAYLIST = Path("BD_Premium_Entertainment_Final.m3u")
 
 BASE_URL = "https://epgshare01.online/epgshare01/"
 
 SOURCES = [
-    ("Canada", BASE_URL + "epg_ripper_CA1.xml.gz"),
-    ("USA", BASE_URL + "epg_ripper_US1.xml.gz"),
-    ("US Locals", BASE_URL + "epg_ripper_US_LOCALS2.xml.gz"),
+    ("Canada", BASE_URL + "epg_ripper_CA2.xml.gz"),
+    ("USA", BASE_URL + "epg_ripper_US2.xml.gz"),
+    ("US Locals", BASE_URL + "epg_ripper_US_LOCALS1.xml.gz"),
     ("US Sports", BASE_URL + "epg_ripper_US_SPORTS1.xml.gz"),
     ("UK", BASE_URL + "epg_ripper_UK1.xml.gz"),
     ("Australia", BASE_URL + "epg_ripper_AU1.xml.gz"),
@@ -32,7 +36,9 @@ REPORT = Path("dist/epg-update-report.txt")
 def download(url, destination, minimum_size=1000):
     request = urllib.request.Request(
         url,
-        headers={"User-Agent": "BD-Premium-Entertainment-EPG/4.0"}
+        headers={
+            "User-Agent": "BD-Premium-Entertainment-EPG/5.0"
+        }
     )
 
     print(f"Downloading: {url}")
@@ -46,7 +52,9 @@ def download(url, destination, minimum_size=1000):
                 target.write(chunk)
 
     if destination.stat().st_size < minimum_size:
-        raise RuntimeError(f"Source file is unexpectedly small: {url}")
+        raise RuntimeError(
+            f"Source file is unexpectedly small: {url}"
+        )
 
     with gzip.open(destination, "rb") as test:
         test.read(1)
@@ -55,15 +63,20 @@ def download(url, destination, minimum_size=1000):
 def get_playlist_ids():
     ids = set()
 
-    with PLAYLIST.open("r", encoding="utf-8", errors="ignore") as file:
+    with PLAYLIST.open(
+        "r", encoding="utf-8", errors="ignore"
+    ) as file:
         for line in file:
             if line.startswith("#EXTINF"):
                 match = re.search(r'tvg-id="([^"]*)"', line)
+
                 if match and match.group(1).strip():
                     ids.add(match.group(1).strip())
 
     if not ids:
-        raise RuntimeError("No playlist tvg-id values were found.")
+        raise RuntimeError(
+            "No playlist tvg-id values were found."
+        )
 
     return ids
 
@@ -71,6 +84,7 @@ def get_playlist_ids():
 def scan_source(path, wanted):
     channel_ids = set()
     programme_ids = set()
+
     total_channels = 0
     total_programmes = 0
     depth = 0
@@ -87,12 +101,14 @@ def scan_source(path, wanted):
                 if element.tag == "channel":
                     total_channels += 1
                     channel_id = element.get("id")
+
                     if channel_id in wanted:
                         channel_ids.add(channel_id)
 
                 elif element.tag == "programme":
                     total_programmes += 1
                     channel_id = element.get("channel")
+
                     if channel_id in wanted:
                         programme_ids.add(channel_id)
 
@@ -100,7 +116,12 @@ def scan_source(path, wanted):
 
             depth -= 1
 
-    return channel_ids, programme_ids, total_channels, total_programmes
+    return (
+        channel_ids,
+        programme_ids,
+        total_channels,
+        total_programmes
+    )
 
 
 def write_records(path, output, selected_ids, record_type):
@@ -126,14 +147,20 @@ def write_records(path, output, selected_ids, record_type):
                     if record_type == "channel":
                         if channel_id not in seen_channels:
                             output.write(
-                                ET.tostring(element, encoding="utf-8")
+                                ET.tostring(
+                                    element,
+                                    encoding="utf-8"
+                                )
                             )
                             output.write(b"\n")
                             seen_channels.add(channel_id)
                             written += 1
                     else:
                         output.write(
-                            ET.tostring(element, encoding="utf-8")
+                            ET.tostring(
+                                element,
+                                encoding="utf-8"
+                            )
                         )
                         output.write(b"\n")
                         written += 1
@@ -150,28 +177,41 @@ def write_records(path, output, selected_ids, record_type):
 
 def main():
     if not PLAYLIST.exists():
-        raise FileNotFoundError(f"Playlist not found: {PLAYLIST}")
+        raise FileNotFoundError(
+            f"Playlist not found: {PLAYLIST}"
+        )
 
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
 
-    baseline_file = OUTPUT.parent / "baseline-source.xml.gz"
-    temporary_file = OUTPUT.with_name(OUTPUT.name + ".tmp.gz")
+    baseline_file = (
+        OUTPUT.parent / "baseline-source.xml.gz"
+    )
+
+    temporary_file = OUTPUT.with_name(
+        OUTPUT.name + ".tmp.gz"
+    )
 
     source_files = []
     source_stats = []
 
     try:
+        # 1. Read playlist channel IDs.
         wanted = get_playlist_ids()
         print(f"Playlist channel IDs: {len(wanted)}")
 
-        # Download and inspect every regional/specialist source.
-        for index, (name, url) in enumerate(SOURCES, start=1):
-            source_file = OUTPUT.parent / f"source-{index}.xml.gz"
+        # 2. Download and inspect live EPG sources.
+        for index, (name, url) in enumerate(
+            SOURCES, start=1
+        ):
+            source_file = (
+                OUTPUT.parent / f"source-{index}.xml.gz"
+            )
 
             try:
                 download(url, source_file)
-                channels, programmes, total_ch, total_prog = scan_source(
-                    source_file, wanted
+
+                channels, programmes, total_ch, total_prog = (
+                    scan_source(source_file, wanted)
                 )
 
                 usable = channels & programmes
@@ -189,40 +229,60 @@ def main():
                 )
 
                 print(
-                    f"{name}: {len(usable)} usable matching channels"
+                    f"{name}: "
+                    f"{len(usable)} usable matching channels"
                 )
 
             except Exception as error:
-                source_stats.append(f"{name}: FAILED - {error}")
-                print(f"WARNING: {name} source failed: {error}")
+                source_stats.append(
+                    f"{name}: FAILED - {error}"
+                )
+
+                print(
+                    f"WARNING: {name} source failed: {error}"
+                )
+
                 source_file.unlink(missing_ok=True)
 
         if not source_files:
-            raise RuntimeError("All live EPG sources failed.")
+            raise RuntimeError(
+                "All live EPG sources failed."
+            )
 
-        # Download the existing B&D guide for fallback coverage.
-        download(BASELINE_URL, baseline_file, 100_000)
-
-        base_channels, base_programmes, _, _ = scan_source(
-            baseline_file, wanted
+        # 3. Download existing B&D guide as fallback.
+        download(
+            BASELINE_URL,
+            baseline_file,
+            minimum_size=100_000
         )
+
+        (
+            base_channels,
+            base_programmes,
+            _,
+            _
+        ) = scan_source(baseline_file, wanted)
+
         baseline_usable = base_channels & base_programmes
 
-        # Assign each channel to the first source with both a channel
-        # definition and programme records.
+        # 4. Assign each channel to the first usable source.
         source_selections = []
         assigned = set()
 
         for source in source_files:
             selected = source["usable"] - assigned
-            source_selections.append((source, selected))
+
+            source_selections.append(
+                (source, selected)
+            )
+
             assigned.update(selected)
 
-        # Anything not covered by a live source uses the B&D baseline.
         fallback_ids = wanted - assigned
 
         if not fallback_ids.issubset(baseline_usable):
             missing = fallback_ids - baseline_usable
+
             raise RuntimeError(
                 "Baseline cannot cover all remaining channels. "
                 f"Missing channel schedules: {len(missing)}. "
@@ -231,46 +291,63 @@ def main():
 
         if not assigned:
             raise RuntimeError(
-                "No live source matched any playlist schedules."
+                "No live source matched any playlist schedules. "
+                "Previous output preserved."
             )
 
         print(f"Live source coverage: {len(assigned)}")
-        print(f"Baseline fallback coverage: {len(fallback_ids)}")
+        print(
+            f"Baseline fallback coverage: {len(fallback_ids)}"
+        )
 
-        # Build a new guide without touching the existing output.
+        # 5. Build a temporary EPG.
         with gzip.open(temporary_file, "wb") as output:
             output.write(
-                b'<?xml version="1.0" encoding="UTF-8"?>\n<tv>\n'
+                b'<?xml version="1.0" encoding="UTF-8"?>\n'
+                b"<tv>\n"
             )
 
-            # Write channel definitions.
             for source, selected in source_selections:
                 if selected:
                     write_records(
-                        source["path"], output, selected, "channel"
+                        source["path"],
+                        output,
+                        selected,
+                        "channel"
                     )
 
             write_records(
-                baseline_file, output, fallback_ids, "channel"
+                baseline_file,
+                output,
+                fallback_ids,
+                "channel"
             )
 
-            # Write programme records from the matching source.
             for source, selected in source_selections:
                 if selected:
                     write_records(
-                        source["path"], output, selected, "programme"
+                        source["path"],
+                        output,
+                        selected,
+                        "programme"
                     )
 
             write_records(
-                baseline_file, output, fallback_ids, "programme"
+                baseline_file,
+                output,
+                fallback_ids,
+                "programme"
             )
 
             output.write(b"</tv>\n")
 
-        # Validate the finished guide before replacing production output.
-        final_channels, final_programmes, _, total_programmes = (
-            scan_source(temporary_file, wanted)
-        )
+        # 6. Validate the completed guide.
+        (
+            final_channels,
+            final_programmes,
+            _,
+            total_programmes
+        ) = scan_source(temporary_file, wanted)
 
         missing_channels = wanted - final_channels
         missing_schedules = wanted - final_programmes
@@ -278,17 +355,22 @@ def main():
         if missing_channels or missing_schedules:
             raise RuntimeError(
                 "Final validation failed. "
-                f"Missing channel definitions: {len(missing_channels)}. "
-                f"Missing schedules: {len(missing_schedules)}. "
+                f"Missing channel definitions: "
+                f"{len(missing_channels)}. "
+                f"Missing schedules: "
+                f"{len(missing_schedules)}. "
                 "Previous output preserved."
             )
 
         if len(final_channels) != len(wanted):
-            raise RuntimeError("Final channel count does not match playlist.")
+            raise RuntimeError(
+                "Final channel count does not match playlist."
+            )
 
-        # Replace the published output only after successful validation.
+        # 7. Replace production output only after validation.
         temporary_file.replace(OUTPUT)
 
+        # 8. Generate refresh report.
         report = [
             "B&D PREMIUM ENTERTAINMENT - EPG REFRESH REPORT",
             "================================================",
@@ -297,7 +379,8 @@ def main():
             f"Live source channels: {len(assigned)}",
             f"Baseline fallback channels: {len(fallback_ids)}",
             f"Final channel definitions: {len(final_channels)}",
-            f"Channels with programme schedules: {len(final_programmes)}",
+            f"Channels with programme schedules: "
+            f"{len(final_programmes)}",
             f"Final programme records: {total_programmes}",
             "",
             "SOURCE STATUS:",
@@ -307,7 +390,12 @@ def main():
         ]
 
         report_text = "\n".join(report) + "\n"
-        REPORT.write_text(report_text, encoding="utf-8")
+
+        REPORT.write_text(
+            report_text,
+            encoding="utf-8"
+        )
+
         print(report_text)
 
     finally:
