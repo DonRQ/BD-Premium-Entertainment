@@ -1,4 +1,3 @@
-
 import gzip
 import re
 import urllib.request
@@ -10,13 +9,13 @@ from html import unescape
 
 # ============================================================
 # B&D PREMIUM ENTERTAINMENT
-# MULTI-SOURCE EPG UPDATER - MATCHING VERSION 2
+# MULTI-SOURCE EPG UPDATER - MATCHING VERSION 3
 # ============================================================
 
 PLAYLIST = Path("BD_Premium_Entertainment_Final.m3u")
-
 BASE_URL = "https://epgshare01.online/epgshare01/"
 
+# Earlier sources have priority. ALL_SOURCES is the final catch-all.
 SOURCES = [
     ("Canada", BASE_URL + "epg_ripper_CA2.xml.gz"),
     ("USA", BASE_URL + "epg_ripper_US2.xml.gz"),
@@ -25,6 +24,7 @@ SOURCES = [
     ("UK", BASE_URL + "epg_ripper_UK1.xml.gz"),
     ("Australia", BASE_URL + "epg_ripper_AU1.xml.gz"),
     ("New Zealand", BASE_URL + "epg_ripper_NZ1.xml.gz"),
+    ("All Sources", BASE_URL + "epg_ripper_ALL_SOURCES1.xml.gz"),
 ]
 
 BASELINE_URL = (
@@ -37,7 +37,6 @@ REPORT = Path("dist/epg-update-report.txt")
 
 
 def normalize(value):
-    """Normalize IDs and names for cautious secondary matching."""
     return re.sub(
         r"[^a-z0-9]",
         "",
@@ -48,14 +47,12 @@ def normalize(value):
 def download(url, destination, minimum_size=1000):
     request = urllib.request.Request(
         url,
-        headers={
-            "User-Agent": "BD-Premium-Entertainment-EPG/6.0"
-        }
+        headers={"User-Agent": "BD-Premium-Entertainment-EPG/7.0"}
     )
 
     print(f"Downloading: {url}")
 
-    with urllib.request.urlopen(request, timeout=300) as response:
+    with urllib.request.urlopen(request, timeout=600) as response:
         with destination.open("wb") as target:
             while True:
                 chunk = response.read(1024 * 1024)
@@ -64,81 +61,58 @@ def download(url, destination, minimum_size=1000):
                 target.write(chunk)
 
     if destination.stat().st_size < minimum_size:
-        raise RuntimeError(
-            f"Source file is unexpectedly small: {url}"
-        )
+        raise RuntimeError(f"Source file is unexpectedly small: {url}")
 
     with gzip.open(destination, "rb") as test:
         test.read(1)
 
 
 def read_playlist():
-    """Read unique playlist IDs and their display names."""
     playlist_names = defaultdict(set)
     playlist_ids = set()
 
-    with PLAYLIST.open(
-        "r", encoding="utf-8", errors="ignore"
-    ) as file:
+    with PLAYLIST.open("r", encoding="utf-8", errors="ignore") as file:
         for line in file:
             if not line.startswith("#EXTINF"):
                 continue
 
             id_match = re.search(
-                r'\btvg-id="([^"]*)"',
-                line,
-                re.IGNORECASE
+                r'\btvg-id="([^"]*)"', line, re.IGNORECASE
             )
-
             name_match = re.search(
-                r'\btvg-name="([^"]*)"',
-                line,
-                re.IGNORECASE
+                r'\btvg-name="([^"]*)"', line, re.IGNORECASE
             )
 
             if not id_match:
                 continue
 
             channel_id = id_match.group(1).strip()
-
             if not channel_id:
                 continue
 
             playlist_ids.add(channel_id)
 
             if name_match:
-                channel_name = name_match.group(1).strip()
-                normalized_name = normalize(channel_name)
-
-                if normalized_name:
-                    playlist_names[normalized_name].add(
-                        channel_id
-                    )
+                name = normalize(name_match.group(1).strip())
+                if name:
+                    playlist_names[name].add(channel_id)
 
     if not playlist_ids:
-        raise RuntimeError(
-            "No playlist tvg-id values were found."
-        )
+        raise RuntimeError("No playlist tvg-id values were found.")
 
     return playlist_ids, playlist_names
 
 
 def scan_source(path):
-    """
-    Read channel definitions and programme coverage.
-    Keep channel display names for safe name matching.
-    """
     channels = {}
     programme_ids = set()
-
     total_channels = 0
     total_programmes = 0
     depth = 0
 
     with gzip.open(path, "rb") as stream:
         for event, element in ET.iterparse(
-            stream,
-            events=("start", "end")
+            stream, events=("start", "end")
         ):
             if event == "start":
                 depth += 1
@@ -147,27 +121,20 @@ def scan_source(path):
             if depth == 2:
                 if element.tag == "channel":
                     total_channels += 1
-
                     channel_id = element.get("id")
 
                     if channel_id:
-                        display_names = set()
-
+                        names = set()
                         for child in element:
-                            if child.tag == "display-name":
-                                if child.text:
-                                    name = normalize(child.text)
-
-                                    if name:
-                                        display_names.add(name)
-
-                        channels[channel_id] = display_names
+                            if child.tag == "display-name" and child.text:
+                                name = normalize(child.text)
+                                if name:
+                                    names.add(name)
+                        channels[channel_id] = names
 
                 elif element.tag == "programme":
                     total_programmes += 1
-
                     channel_id = element.get("channel")
-
                     if channel_id:
                         programme_ids.add(channel_id)
 
@@ -175,45 +142,23 @@ def scan_source(path):
 
             depth -= 1
 
-    return (
-        channels,
-        programme_ids,
-        total_channels,
-        total_programmes
-    )
+    return channels, programme_ids, total_channels, total_programmes
 
 
 def build_source_mapping(
-    channels,
-    programme_ids,
-    playlist_ids,
-    playlist_names
+    channels, programme_ids, playlist_ids, playlist_names
 ):
-    """
-    Match source IDs to playlist IDs.
-
-    Priority:
-      1. Exact ID
-      2. Normalized ID, only if unique
-      3. Normalized channel name, only if unique
-
-    Reject ambiguous source-to-playlist mappings.
-    """
     normalized_playlist_ids = defaultdict(set)
 
     for playlist_id in playlist_ids:
-        normalized_playlist_ids[
-            normalize(playlist_id)
-        ].add(playlist_id)
+        normalized_playlist_ids[normalize(playlist_id)].add(playlist_id)
 
     source_name_index = defaultdict(set)
 
     for source_id, names in channels.items():
-        if source_id not in programme_ids:
-            continue
-
-        for name in names:
-            source_name_index[name].add(source_id)
+        if source_id in programme_ids:
+            for name in names:
+                source_name_index[name].add(source_id)
 
     candidates = {}
 
@@ -221,114 +166,76 @@ def build_source_mapping(
         if source_id not in programme_ids:
             continue
 
-        # Priority 1: exact ID.
         if source_id in playlist_ids:
-            candidates[source_id] = (
-                source_id,
-                "exact"
-            )
+            candidates[source_id] = (source_id, "exact")
             continue
 
-        # Priority 2: normalized ID.
-        normalized_id = normalize(source_id)
         possible_ids = normalized_playlist_ids.get(
-            normalized_id,
-            set()
+            normalize(source_id), set()
         )
 
         if len(possible_ids) == 1:
             candidates[source_id] = (
-                next(iter(possible_ids)),
-                "normalized"
+                next(iter(possible_ids)), "normalized"
             )
             continue
 
-        # Priority 3: unique normalized display name.
         name_candidates = set()
 
         for name in names:
             if len(source_name_index[name]) != 1:
                 continue
 
-            possible_targets = playlist_names.get(
-                name,
-                set()
-            )
-
-            if len(possible_targets) == 1:
-                name_candidates.update(possible_targets)
+            targets = playlist_names.get(name, set())
+            if len(targets) == 1:
+                name_candidates.update(targets)
 
         if len(name_candidates) == 1:
             candidates[source_id] = (
-                next(iter(name_candidates)),
-                "name"
+                next(iter(name_candidates)), "name"
             )
 
-    # Prevent two source IDs from claiming the same playlist ID.
     by_target = defaultdict(list)
-
-    priority = {
-        "exact": 0,
-        "normalized": 1,
-        "name": 2
-    }
+    priority = {"exact": 0, "normalized": 1, "name": 2}
 
     for source_id, (target_id, method) in candidates.items():
-        by_target[target_id].append(
-            (source_id, method)
-        )
+        by_target[target_id].append((source_id, method))
 
     mapping = {}
-    counts = {
-        "exact": 0,
-        "normalized": 0,
-        "name": 0
-    }
+    methods = {}
 
     for target_id, options in by_target.items():
-        best_priority = min(
-            priority[method]
-            for _, method in options
-        )
-
+        best_priority = min(priority[method] for _, method in options)
         best = [
             (source_id, method)
             for source_id, method in options
             if priority[method] == best_priority
         ]
 
-        # If equally ranked source IDs compete, reject the match.
         if len(best) != 1:
             continue
 
         source_id, method = best[0]
-
         mapping[source_id] = target_id
-        counts[method] += 1
+        methods[source_id] = method
 
-    return mapping, counts
+    return mapping, methods
 
 
 def write_records(path, output, mapping, record_type):
-    """
-    Write selected records and rewrite their IDs to the
-    canonical playlist IDs.
-    """
     written = 0
     seen_channels = set()
     depth = 0
 
     with gzip.open(path, "rb") as stream:
         for event, element in ET.iterparse(
-            stream,
-            events=("start", "end")
+            stream, events=("start", "end")
         ):
             if event == "start":
                 depth += 1
                 continue
 
             if depth == 2 and element.tag == record_type:
-
                 if record_type == "channel":
                     source_id = element.get("id")
                 else:
@@ -337,38 +244,23 @@ def write_records(path, output, mapping, record_type):
                 target_id = mapping.get(source_id)
 
                 if target_id:
-
                     if record_type == "channel":
                         if target_id not in seen_channels:
                             element.set("id", target_id)
-
                             output.write(
-                                ET.tostring(
-                                    element,
-                                    encoding="utf-8"
-                                )
+                                ET.tostring(element, encoding="utf-8")
                             )
                             output.write(b"\n")
-
                             seen_channels.add(target_id)
                             written += 1
-
                     else:
                         element.set("channel", target_id)
-
                         output.write(
-                            ET.tostring(
-                                element,
-                                encoding="utf-8"
-                            )
+                            ET.tostring(element, encoding="utf-8")
                         )
                         output.write(b"\n")
-
                         written += 1
 
-                element.clear()
-
-            if depth == 2:
                 element.clear()
 
             depth -= 1
@@ -378,47 +270,32 @@ def write_records(path, output, mapping, record_type):
 
 def main():
     if not PLAYLIST.exists():
-        raise FileNotFoundError(
-            f"Playlist not found: {PLAYLIST}"
-        )
+        raise FileNotFoundError(f"Playlist not found: {PLAYLIST}")
 
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
 
     baseline_file = OUTPUT.parent / "baseline-source.xml.gz"
-
-    temporary_file = OUTPUT.with_name(
-        OUTPUT.name + ".tmp.gz"
-    )
+    temporary_file = OUTPUT.with_name(OUTPUT.name + ".tmp.gz")
 
     source_files = []
+    source_selections = []
     source_stats = []
 
     try:
-        # 1. Read playlist.
         playlist_ids, playlist_names = read_playlist()
+        print(f"Unique playlist IDs: {len(playlist_ids)}")
 
-        print(
-            f"Unique playlist IDs: {len(playlist_ids)}"
-        )
-
-        # 2. Download and match live sources.
-        source_selections = []
         assigned = set()
-
         total_exact = 0
         total_normalized = 0
         total_name = 0
 
-        for index, (name, url) in enumerate(
-            SOURCES,
-            start=1
-        ):
-            source_file = (
-                OUTPUT.parent / f"source-{index}.xml.gz"
-            )
+        for index, (name, url) in enumerate(SOURCES, start=1):
+            source_file = OUTPUT.parent / f"source-{index}.xml.gz"
 
             try:
                 download(url, source_file)
+                source_files.append(source_file)
 
                 (
                     channels,
@@ -427,82 +304,66 @@ def main():
                     total_prog
                 ) = scan_source(source_file)
 
-                mapping, counts = build_source_mapping(
+                mapping, methods = build_source_mapping(
                     channels,
                     programme_ids,
                     playlist_ids,
                     playlist_names
                 )
 
-                # Earlier sources have priority.
+                # Earlier sources retain priority.
                 available_mapping = {
                     source_id: target_id
                     for source_id, target_id in mapping.items()
                     if target_id not in assigned
                 }
 
-                selected_targets = set(
-                    available_mapping.values()
-                )
-
-                source_selections.append({
-                    "name": name,
-                    "path": source_file,
-                    "mapping": available_mapping,
-                    "targets": selected_targets
-                })
-
-                assigned.update(selected_targets)
+                selected_targets = set(available_mapping.values())
 
                 exact = sum(
-                    1 for source_id, target_id
-                    in available_mapping.items()
-                    if source_id == target_id
+                    1 for source_id in available_mapping
+                    if methods[source_id] == "exact"
                 )
-
-                normalized = counts["normalized"]
-                name_matches = counts["name"]
+                normalized = sum(
+                    1 for source_id in available_mapping
+                    if methods[source_id] == "normalized"
+                )
+                name_matches = sum(
+                    1 for source_id in available_mapping
+                    if methods[source_id] == "name"
+                )
 
                 total_exact += exact
                 total_normalized += normalized
                 total_name += name_matches
 
+                source_selections.append({
+                    "name": name,
+                    "path": source_file,
+                    "mapping": available_mapping,
+                })
+
+                assigned.update(selected_targets)
+
                 source_stats.append(
                     f"{name}: downloaded; "
-                    f"{len(selected_targets)} matched channels; "
-                    f"exact={exact}; "
-                    f"normalized={normalized}; "
+                    f"{len(selected_targets)} matched; "
+                    f"exact={exact}; normalized={normalized}; "
                     f"name={name_matches}; "
                     f"{total_prog} programme records"
                 )
 
-                print(
-                    f"{name}: {len(selected_targets)} "
-                    f"matched playlist channels"
-                )
+                print(f"{name}: {len(selected_targets)} matched channels")
 
             except Exception as error:
-                source_stats.append(
-                    f"{name}: FAILED - {error}"
-                )
-
-                print(
-                    f"WARNING: {name} source failed: {error}"
-                )
-
+                source_stats.append(f"{name}: FAILED - {error}")
+                print(f"WARNING: {name} source failed: {error}")
                 source_file.unlink(missing_ok=True)
 
         if not source_selections:
-            raise RuntimeError(
-                "All live EPG sources failed."
-            )
+            raise RuntimeError("All live EPG sources failed.")
 
-        # 3. Download existing B&D fallback.
-        download(
-            BASELINE_URL,
-            baseline_file,
-            minimum_size=100_000
-        )
+        download(BASELINE_URL, baseline_file, minimum_size=100_000)
 
         (
             baseline_channels,
@@ -511,19 +372,13 @@ def main():
             _
         ) = scan_source(baseline_file)
 
-        baseline_usable = (
-            set(baseline_channels) & baseline_programmes
-        )
-
-        # 4. Determine fallback channels.
+        baseline_usable = set(baseline_channels) & baseline_programmes
         fallback_ids = playlist_ids - assigned
 
         if not fallback_ids.issubset(baseline_usable):
             missing = fallback_ids - baseline_usable
-
             raise RuntimeError(
-                "Baseline cannot cover all remaining channels. "
-                f"Missing schedules: {len(missing)}. "
+                f"Baseline cannot cover {len(missing)} remaining channels. "
                 "Previous output preserved."
             )
 
@@ -534,58 +389,38 @@ def main():
             )
 
         print(f"Live source coverage: {len(assigned)}")
-        print(
-            f"Baseline fallback coverage: {len(fallback_ids)}"
-        )
+        print(f"Baseline fallback coverage: {len(fallback_ids)}")
 
-        # 5. Build the temporary EPG.
         with gzip.open(temporary_file, "wb") as output:
-
             output.write(
                 b'<?xml version="1.0" encoding="UTF-8"?>\n'
                 b"<tv>\n"
             )
 
-            # Channel definitions.
             for source in source_selections:
                 write_records(
-                    source["path"],
-                    output,
-                    source["mapping"],
-                    "channel"
+                    source["path"], output, source["mapping"], "channel"
                 )
 
             baseline_mapping = {
-                channel_id: channel_id
-                for channel_id in fallback_ids
+                channel_id: channel_id for channel_id in fallback_ids
             }
 
             write_records(
-                baseline_file,
-                output,
-                baseline_mapping,
-                "channel"
+                baseline_file, output, baseline_mapping, "channel"
             )
 
-            # Programme records.
             for source in source_selections:
                 write_records(
-                    source["path"],
-                    output,
-                    source["mapping"],
-                    "programme"
+                    source["path"], output, source["mapping"], "programme"
                 )
 
             write_records(
-                baseline_file,
-                output,
-                baseline_mapping,
-                "programme"
+                baseline_file, output, baseline_mapping, "programme"
             )
 
             output.write(b"</tv>\n")
 
-        # 6. Validate the completed EPG.
         (
             final_channels,
             final_programmes,
@@ -599,10 +434,8 @@ def main():
         if missing_channels or missing_schedules:
             raise RuntimeError(
                 "Final validation failed. "
-                f"Missing channel definitions: "
-                f"{len(missing_channels)}. "
-                f"Missing schedules: "
-                f"{len(missing_schedules)}. "
+                f"Missing channel definitions: {len(missing_channels)}. "
+                f"Missing schedules: {len(missing_schedules)}. "
                 "Previous output preserved."
             )
 
@@ -611,10 +444,9 @@ def main():
                 "Final channel count does not match playlist."
             )
 
-        # 7. Replace output only after all validation passes.
+        # Replace the existing output only after validation succeeds.
         temporary_file.replace(OUTPUT)
 
-        # 8. Write detailed report.
         report = [
             "B&D PREMIUM ENTERTAINMENT - EPG REFRESH REPORT",
             "================================================",
@@ -626,8 +458,7 @@ def main():
             f"Normalized ID matches: {total_normalized}",
             f"Channel-name matches: {total_name}",
             f"Final channel definitions: {len(final_channels)}",
-            f"Channels with programme schedules: "
-            f"{len(final_programmes)}",
+            f"Channels with programme schedules: {len(final_programmes)}",
             f"Final programme records: {total_programmes}",
             "",
             "SOURCE STATUS:",
@@ -637,20 +468,15 @@ def main():
         ]
 
         report_text = "\n".join(report) + "\n"
-
-        REPORT.write_text(
-            report_text,
-            encoding="utf-8"
-        )
-
+        REPORT.write_text(report_text, encoding="utf-8")
         print(report_text)
 
     finally:
         baseline_file.unlink(missing_ok=True)
         temporary_file.unlink(missing_ok=True)
 
-        for source in source_files:
-            source.unlink(missing_ok=True)
+        for source_file in source_files:
+            source_file.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
