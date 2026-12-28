@@ -39,9 +39,9 @@ jobs:
 
       - name: Confirm required files
         run: |
-          test -f BD_Premium_Entertainment_Final.m3u
+          test -f BD_Premium_Entertainment_MASTER.m3u
           test -f scripts/scripts/update_epg.py
-          echo "Playlist and updater files found."
+          echo "Master playlist and updater files found."
 
       - name: Refresh EPG from multiple sources
         run: python scripts/scripts/update_epg.py
@@ -50,6 +50,7 @@ jobs:
         run: |
           python - <<'PY'
           import gzip
+          import xml.etree.ElementTree as ET
           from pathlib import Path
 
           epg = Path("dist/BD_Premium_Entertainment_EPG.xml.gz")
@@ -64,14 +65,28 @@ jobs:
           if not report.exists():
               raise SystemExit("ERROR: EPG refresh report is missing.")
 
-          with gzip.open(epg, "rb") as f:
-              header = f.read(200)
+          try:
+              with gzip.open(epg, "rb") as f:
+                  root = ET.parse(f).getroot()
+          except Exception as exc:
+              raise SystemExit(f"ERROR: EPG is not valid XML: {exc}")
 
-          if b"<tv" not in header:
-              raise SystemExit("ERROR: Output does not look like XMLTV.")
+          if root.tag != "tv":
+              raise SystemExit("ERROR: XML root element is not <tv>.")
+
+          channels = root.findall("channel")
+          programmes = root.findall("programme")
+
+          if not channels:
+              raise SystemExit("ERROR: EPG contains no channel definitions.")
+
+          if not programmes:
+              raise SystemExit("ERROR: EPG contains no programme listings.")
 
           print(f"EPG file verified: {epg.stat().st_size:,} bytes")
-          print("Refresh report verified.")
+          print(f"Channels: {len(channels):,}")
+          print(f"Programmes: {len(programmes):,}")
+          print("XMLTV structure and refresh report verified.")
           PY
 
       - name: Add refresh report to job summary
