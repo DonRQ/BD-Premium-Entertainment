@@ -11,10 +11,10 @@ from html import unescape
 
 # ============================================================
 # B&D PREMIUM ENTERTAINMENT
-# MULTI-SOURCE EPG UPDATER - MATCHING VERSION 5
+# MULTI-SOURCE EPG UPDATER - MASTER PLAYLIST VERSION
 # ============================================================
 
-PLAYLIST = Path("BD_Premium_Entertainment_Final.m3u")
+PLAYLIST = Path("BD_Premium_Entertainment_MASTER.m3u")
 BASE_URL = "https://epgshare01.online/epgshare01/"
 
 # Sources are processed in priority order.
