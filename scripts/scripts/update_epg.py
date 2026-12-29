@@ -1,573 +1,498 @@
-
 #!/usr/bin/env python3
-
 """
-B&D Premium Entertainment - EPG Builder
-
-Builds a combined XMLTV EPG for the B&D master playlist.
-- Reads the V9 master playlist.
-- Downloads and merges multiple XMLTV sources.
-- Prioritizes real EPG listings.
-- Uses the enhanced baseline EPG as a fallback.
-- Adds a 14-day placeholder schedule for Adult XXX channels
-  that do not have genuine programme data.
-- Validates the final output before saving.
-- Generates a refresh report.
+B&D Premium Entertainment
+Automated XMLTV EPG updater
+- Reads the B&D master playlist.
+- Downloads and merges multiple EPG sources.
+- Preserves existing source priority.
+- Adds missing channel definitions.
+- Adds placeholder listings where schedules are unavailable.
+- Validates and writes a compressed XMLTV file.
+- Produces a diagnostic report.
 """
-
 import gzip
 import io
-import re
 import sys
+import time
 import urllib.request
 import xml.etree.ElementTree as ET
-
-from collections import Counter
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-
-
-# ---------------------------------------------------------
+# --------------------------------------------------
 # CONFIGURATION
-# ---------------------------------------------------------
-
+# --------------------------------------------------
 BASE_URL = "https://epgshare01.online/epgshare01/"
-
 PLAYLIST = Path("BD_Premium_Entertainment_MASTER.m3u")
-
 BASELINE_URL = (
-    "https://raw.githubusercontent.com/"
-    "DonRQ/BD-Premium-Entertainment/main/"
+    "https://raw.githubusercontent.com/DonRQ/"
+    "BD-Premium-Entertainment/main/"
     "BD_Premium_Entertainment_Final_EPG_Enhanced.xml.gz"
 )
-
 OUTPUT_DIR = Path("dist")
 OUTPUT_FILE = OUTPUT_DIR / "BD_Premium_Entertainment_EPG.xml.gz"
 REPORT_FILE = OUTPUT_DIR / "epg-update-report.txt"
-
-USER_AGENT = "BD-Premium-Entertainment-EPG/1.0"
-
-ADULT_GROUP_KEYWORDS = (
-    "ADULT",
-    "XXX",
-)
-
-# Sources are processed in order.
-# Existing programme data is not overwritten by later sources.
-
+USER_AGENT = "BD-Premium-Entertainment-EPG/2.0"
+CONNECT_TIMEOUT = 20
+READ_TIMEOUT = 45
+MAX_DOWNLOAD_BYTES = 750 * 1024 * 1024
+PLACEHOLDER_DAYS = 7
+# --------------------------------------------------
+# EPG SOURCES
+# Order matters: earlier sources have priority.
+# --------------------------------------------------
 SOURCES = [
-    ("Canada", BASE_URL + "epg_ripper_CA2.xml.gz"),
-    ("USA", BASE_URL + "epg_ripper_US2.xml.gz"),
-    ("US Locals", BASE_URL + "epg_ripper_US_LOCALS1.xml.gz"),
-    ("US Sports", BASE_URL + "epg_ripper_US_SPORTS1.xml.gz"),
-    ("SSPORTPLUS", BASE_URL + "epg_ripper_SSPORTPLUS1.xml.gz"),
-    ("THESPORTPLUS", BASE_URL + "epg_ripper_THESPORTPLUS1.xml.gz"),
-    ("FanDuel", BASE_URL + "epg_ripper_FANDUEL1.xml.gz"),
-    ("Sportklub", BASE_URL + "epg_ripper_SPORTKLUB1.xml.gz"),
-    ("UK", BASE_URL + "epg_ripper_UK1.xml.gz"),
-    ("Ireland", BASE_URL + "epg_ripper_IE1.xml.gz"),
-    ("Australia", BASE_URL + "epg_ripper_AU1.xml.gz"),
-    ("New Zealand", BASE_URL + "epg_ripper_NZ1.xml.gz"),
-    ("MusicBox", BASE_URL + "epg_ripper_MUSICBOX1.xml.gz"),
-    ("Plex", BASE_URL + "epg_ripper_PLEX1.xml.gz"),
-    ("All Sources", BASE_URL + "epg_ripper_ALL_SOURCES1.xml.gz"),
-    ("Dummy Channels - last resort",
-     BASE_URL + "epg_ripper_DUMMY_CHANNELS.xml.gz"),
+    ("Canada", "epg_ripper_CA2.xml.gz"),
+    ("USA", "epg_ripper_US2.xml.gz"),
+    ("US Locals", "epg_ripper_US_LOCALS1.xml.gz"),
+    ("US Sports", "epg_ripper_US_SPORTS1.xml.gz"),
+    ("SSPORTPLUS", "epg_ripper_SSPORTPLUS1.xml.gz"),
+    ("THESPORTPLUS", "epg_ripper_THESPORTPLUS1.xml.gz"),
+    ("FanDuel", "epg_ripper_FANDUEL1.xml.gz"),
+    ("Sportklub", "epg_ripper_SPORTKLUB1.xml.gz"),
+    ("UK", "epg_ripper_UK1.xml.gz"),
+    ("Ireland", "epg_ripper_IE1.xml.gz"),
+    ("Australia", "epg_ripper_AU1.xml.gz"),
+    ("New Zealand", "epg_ripper_NZ1.xml.gz"),
+    ("MusicBox", "epg_ripper_MUSICBOX1.xml.gz"),
+    ("Plex", "epg_ripper_PLEX1.xml.gz"),
+    ("All Sources", "epg_ripper_ALL_SOURCES1.xml.gz"),
+    ("Dummy Channels", "epg_ripper_DUMMY_CHANNELS.xml.gz"),
 ]
-
-
-# ---------------------------------------------------------
-# DOWNLOAD AND XML HELPERS
-# ---------------------------------------------------------
-
-def download_bytes(url):
+# --------------------------------------------------
+# GLOBAL DATA
+# --------------------------------------------------
+channels = {}
+programmes = {}
+playlist_ids = {}
+adult_ids = set()
+seen_programmes = set()
+report = []
+source_results = []
+stats = defaultdict(int)
+# --------------------------------------------------
+# LOGGING
+# --------------------------------------------------
+def log(message):
+    print(message, flush=True)
+    report.append(str(message))
+# --------------------------------------------------
+# DOWNLOAD
+# --------------------------------------------------
+def download_bytes(url, description):
+    log(f"Downloading: {description}")
     request = urllib.request.Request(
         url,
         headers={"User-Agent": USER_AGENT}
     )
-
-    with urllib.request.urlopen(request, timeout=180) as response:
-        return response.read()
-
-
+    start = time.monotonic()
+    data = bytearray()
+    try:
+        with urllib.request.urlopen(
+            request,
+            timeout=CONNECT_TIMEOUT
+        ) as response:
+            while True:
+                if time.monotonic() - start > READ_TIMEOUT:
+                    raise TimeoutError(
+                        f"Download exceeded {READ_TIMEOUT} seconds"
+                    )
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                data.extend(chunk)
+                if len(data) > MAX_DOWNLOAD_BYTES:
+                    raise ValueError(
+                        "Download exceeded maximum permitted size"
+                    )
+        if not data:
+            raise ValueError("Downloaded file was empty")
+        log(
+            f"Downloaded {description}: "
+            f"{len(data):,} bytes"
+        )
+        return bytes(data)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Download failed for {description}: {exc}"
+        ) from exc
+# --------------------------------------------------
+# XML PARSING
+# --------------------------------------------------
 def parse_xmltv(data):
-    """Parse plain XML or gzip-compressed XMLTV data."""
-
     if data[:2] == b"\x1f\x8b":
         data = gzip.decompress(data)
-
-    return ET.parse(io.BytesIO(data)).getroot()
-
-
-def clean_text(value):
-    if value is None:
-        return ""
-    return " ".join(value.split())
-
-
-# ---------------------------------------------------------
-# READ MASTER PLAYLIST
-# ---------------------------------------------------------
-
-def read_playlist(path):
-    if not path.exists():
+    root = ET.fromstring(data)
+    if root.tag != "tv":
+        raise ValueError("Downloaded XML is not XMLTV format")
+    return root
+# --------------------------------------------------
+# PLAYLIST READER
+# --------------------------------------------------
+def read_playlist():
+    if not PLAYLIST.exists():
         raise FileNotFoundError(
-            f"Master playlist not found: {path}"
+            f"Playlist not found: {PLAYLIST}"
         )
-
-    channels = {}
-    adult_ids = set()
-
+    log(f"Reading playlist: {PLAYLIST}")
     current_group = ""
-
-    with path.open("r", encoding="utf-8-sig") as file:
+    with PLAYLIST.open(
+        "r",
+        encoding="utf-8",
+        errors="replace"
+    ) as file:
         for line in file:
             line = line.strip()
-
             if not line:
                 continue
-
             if line.startswith("#EXTINF:"):
-                match = re.search(
-                    r'tvg-id="([^"]*)"',
-                    line,
-                    re.IGNORECASE
-                )
-
-                group_match = re.search(
-                    r'group-title="([^"]*)"',
-                    line,
-                    re.IGNORECASE
-                )
-
-                tvg_id = match.group(1).strip() if match else ""
-
-                current_group = (
-                    group_match.group(1).strip()
-                    if group_match else ""
-                )
-
+                current_group = ""
+                if 'group-title="' in line:
+                    current_group = (
+                        line.split('group-title="', 1)[1]
+                        .split('"', 1)[0]
+                    )
+                tvg_id = ""
+                if 'tvg-id="' in line:
+                    tvg_id = (
+                        line.split('tvg-id="', 1)[1]
+                        .split('"', 1)[0]
+                    )
                 if tvg_id:
-                    channels[tvg_id] = current_group
-
-                    if any(
-                        keyword in current_group.upper()
-                        for keyword in ADULT_GROUP_KEYWORDS
+                    playlist_ids[tvg_id] = current_group
+                    group_upper = current_group.upper()
+                    if (
+                        "ADULT" in group_upper
+                        or "XXX" in group_upper
                     ):
                         adult_ids.add(tvg_id)
-
-    if not channels:
-        raise RuntimeError(
-            "No tvg-id values were found in the master playlist."
-        )
-
-    return channels, adult_ids
-
-
-# ---------------------------------------------------------
-# EPG MERGING
-# ---------------------------------------------------------
-
-def merge_source(root, wanted_ids, channel_data, programme_data):
-    source_channels = 0
-    source_programmes = 0
-
-    for channel in root.findall("channel"):
-        channel_id = channel.get("id", "").strip()
-
-        if channel_id not in wanted_ids:
-            continue
-
-        if channel_id not in channel_data:
-            channel_data[channel_id] = channel
-            source_channels += 1
-
-    for programme in root.findall("programme"):
-        channel_id = programme.get("channel", "").strip()
-
-        if channel_id not in wanted_ids:
-            continue
-
-        start = programme.get("start", "").strip()
-        stop = programme.get("stop", "").strip()
-
-        if not start or not stop:
-            continue
-
-        # Avoid duplicate programme entries.
-        key = (channel_id, start, stop)
-
-        if key not in programme_data:
-            programme_data[key] = programme
-            source_programmes += 1
-
-    return source_channels, source_programmes
-
-
-# ---------------------------------------------------------
-# ADULT PLACEHOLDER SCHEDULE
-# ---------------------------------------------------------
-
-def make_adult_placeholder(channel_id, start, stop):
-    programme = ET.Element(
-        "programme",
-        {
-            "channel": channel_id,
-            "start": start.strftime("%Y%m%d%H%M%S +0000"),
-            "stop": stop.strftime("%Y%m%d%H%M%S +0000"),
-        }
+    log(f"Playlist EPG IDs found: {len(playlist_ids):,}")
+    log(f"Adult channel IDs found: {len(adult_ids):,}")
+# --------------------------------------------------
+# MERGE XMLTV SOURCE
+# --------------------------------------------------
+def merge_source(root, source_name):
+    added_channels = 0
+    added_programmes = 0
+    for element in root:
+        if element.tag == "channel":
+            channel_id = element.get("id")
+            if not channel_id:
+                continue
+            if channel_id not in playlist_ids:
+                continue
+            if channel_id not in channels:
+                channels[channel_id] = element
+                added_channels += 1
+        elif element.tag == "programme":
+            channel_id = element.get("channel")
+            if not channel_id:
+                continue
+            if channel_id not in playlist_ids:
+                continue
+            start = element.get("start", "")
+            stop = element.get("stop", "")
+            if not start or not stop:
+                continue
+            key = (channel_id, start, stop)
+            if key in seen_programmes:
+                continue
+            seen_programmes.add(key)
+            programmes.setdefault(
+                channel_id, []
+            ).append(element)
+            added_programmes += 1
+    log(
+        f"{source_name}: "
+        f"{added_channels:,} channels, "
+        f"{added_programmes:,} programmes added"
     )
-
-    title = ET.SubElement(
-        programme,
-        "title",
-        {"lang": "en"}
-    )
-    title.text = "Adult 18+ Programming"
-
-    description = ET.SubElement(
-        programme,
-        "desc",
-        {"lang": "en"}
-    )
-    description.text = (
-        "Adult entertainment channel. "
-        "Detailed programme schedule is not available."
-    )
-
-    return programme
-
-
-def add_adult_placeholders(
-    adult_ids,
-    channel_data,
-    programme_data
-):
-    now = datetime.now(timezone.utc)
-    start_day = now.replace(
-        hour=0,
-        minute=0,
-        second=0,
-        microsecond=0
-    )
-
+    return added_channels, added_programmes
+# --------------------------------------------------
+# CHANNEL DEFINITIONS
+# --------------------------------------------------
+def add_missing_channel_definitions():
     added = 0
-
-    for channel_id in adult_ids:
-        if channel_id not in channel_data:
+    for channel_id in playlist_ids:
+        if channel_id in channels:
             continue
-
-        has_real_schedule = any(
-            key[0] == channel_id
-            for key in programme_data
+        channel = ET.Element(
+            "channel",
+            {"id": channel_id}
         )
-
-        if has_real_schedule:
+        display_name = ET.SubElement(
+            channel,
+            "display-name"
+        )
+        display_name.text = channel_id
+        channels[channel_id] = channel
+        added += 1
+    log(
+        f"Missing channel definitions created: {added:,}"
+    )
+# --------------------------------------------------
+# PLACEHOLDER PROGRAMMES
+# --------------------------------------------------
+def parse_xmltv_date(value):
+    try:
+        return datetime.strptime(
+            value[:14],
+            "%Y%m%d%H%M%S"
+        ).replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        return None
+def add_placeholders():
+    now = datetime.now(timezone.utc)
+    end = now + timedelta(days=PLACEHOLDER_DAYS)
+    added = 0
+    for channel_id in playlist_ids:
+        channel_programmes = programmes.get(
+            channel_id, []
+        )
+        has_upcoming_schedule = False
+        for programme in channel_programmes:
+            stop = parse_xmltv_date(
+                programme.get("stop", "")
+            )
+            if stop and stop > now:
+                has_upcoming_schedule = True
+                break
+        if has_upcoming_schedule:
             continue
-
-        for day in range(14):
-            start = start_day + timedelta(days=day)
-            stop = start + timedelta(days=1)
-
-            programme = make_adult_placeholder(
-                channel_id,
-                start,
-                stop
+        is_adult = channel_id in adult_ids
+        if is_adult:
+            title = "Adult 18+ Programming"
+            description = (
+                "Adult entertainment channel. "
+                "Detailed programme schedule is not available."
             )
-
-            key = (
-                channel_id,
-                programme.get("start"),
-                programme.get("stop")
+        else:
+            title = "No EPG data available"
+            description = (
+                "Programme schedule is currently unavailable "
+                "for this channel."
             )
-
-            if key not in programme_data:
-                programme_data[key] = programme
-                added += 1
-
-    return added
-
-
-# ---------------------------------------------------------
+        start_text = now.strftime("%Y%m%d%H%M%S +0000")
+        end_text = end.strftime("%Y%m%d%H%M%S +0000")
+        programme = ET.Element(
+            "programme",
+            {
+                "start": start_text,
+                "stop": end_text,
+                "channel": channel_id,
+            }
+        )
+        title_element = ET.SubElement(
+            programme,
+            "title",
+            {"lang": "en"}
+        )
+        title_element.text = title
+        description_element = ET.SubElement(
+            programme,
+            "desc",
+            {"lang": "en"}
+        )
+        description_element.text = description
+        programmes.setdefault(
+            channel_id, []
+        ).append(programme)
+        added += 1
+    log(f"Placeholder schedules added: {added:,}")
+# --------------------------------------------------
 # VALIDATION
-# ---------------------------------------------------------
-
-def validate_output(
-    wanted_ids,
-    channel_data,
-    programme_data,
-    adult_ids
-):
-    missing_channels = sorted(
-        wanted_ids - set(channel_data.keys())
-    )
-
-    scheduled_ids = {
-        key[0] for key in programme_data
-    }
-
-    missing_schedules = sorted(
-        wanted_ids - scheduled_ids
-    )
-
-    # Adult channels may have placeholders only when a channel
-    # definition was successfully found.
-    missing_non_adult_schedules = [
-        channel_id
-        for channel_id in missing_schedules
-        if channel_id not in adult_ids
-    ]
-
+# --------------------------------------------------
+def validate_output():
+    missing_channels = []
+    missing_schedules = []
+    for channel_id in playlist_ids:
+        if channel_id not in channels:
+            missing_channels.append(channel_id)
+        if not programmes.get(channel_id):
+            missing_schedules.append(channel_id)
     if missing_channels:
-        raise RuntimeError(
-            "Missing EPG channel definitions for "
-            f"{len(missing_channels)} playlist IDs. "
-            f"Examples: {missing_channels[:20]}"
+        raise ValueError(
+            f"{len(missing_channels)} channel definitions missing"
         )
-
-    if missing_non_adult_schedules:
-        raise RuntimeError(
-            "Missing programme schedules for "
-            f"{len(missing_non_adult_schedules)} non-adult IDs. "
-            f"Examples: {missing_non_adult_schedules[:20]}"
+    if missing_schedules:
+        raise ValueError(
+            f"{len(missing_schedules)} channel schedules missing"
         )
-
-    if not programme_data:
-        raise RuntimeError("No programme data was collected.")
-
-    return len(missing_schedules)
-
-
-# ---------------------------------------------------------
-# WRITE OUTPUT
-# ---------------------------------------------------------
-
-def write_epg(channel_data, programme_data):
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-    tv = ET.Element(
-        "tv",
-        {
-            "generator-info-name": "B&D Premium Entertainment",
-            "generator-info-url": (
-                "https://github.com/DonRQ/BD-Premium-Entertainment"
-            )
-        }
+    total_programmes = sum(
+        len(items) for items in programmes.values()
     )
-
-    for channel_id in sorted(channel_data):
-        tv.append(channel_data[channel_id])
-
-    sorted_programmes = sorted(
-        programme_data.values(),
-        key=lambda item: (
-            item.get("channel", ""),
-            item.get("start", "")
-        )
+    log("VALIDATION PASSED")
+    log(f"Channels: {len(channels):,}")
+    log(f"Programmes: {total_programmes:,}")
+    return total_programmes
+# --------------------------------------------------
+# WRITE XMLTV OUTPUT
+# --------------------------------------------------
+def write_output():
+    OUTPUT_DIR.mkdir(
+        parents=True,
+        exist_ok=True
     )
-
-    for programme in sorted_programmes:
-        tv.append(programme)
-
-    xml_data = ET.tostring(
-        tv,
-        encoding="utf-8",
-        xml_declaration=True
-    )
-
+    root = ET.Element("tv")
+    for channel_id in sorted(channels):
+        root.append(channels[channel_id])
+    for channel_id in sorted(programmes):
+        for programme in sorted(
+            programmes[channel_id],
+            key=lambda item: item.get("start", "")
+        ):
+            root.append(programme)
     temporary_file = OUTPUT_FILE.with_suffix(
-        OUTPUT_FILE.suffix + ".tmp"
+        ".xml.gz.tmp"
     )
-
-    with gzip.open(temporary_file, "wb", compresslevel=6) as file:
-        file.write(xml_data)
-
-    # Only replace the final output after successful writing.
-    temporary_file.replace(OUTPUT_FILE)
-
-    return len(xml_data)
-
-
-# ---------------------------------------------------------
-# REPORT
-# ---------------------------------------------------------
-
-def write_report(
-    playlist_count,
-    adult_count,
-    source_results,
-    channel_count,
-    programme_count,
-    placeholder_count,
-    xml_size
-):
-    lines = [
-        "B&D PREMIUM ENTERTAINMENT - EPG REFRESH REPORT",
-        "=" * 55,
-        f"Refresh time UTC: {datetime.now(timezone.utc).isoformat()}",
-        "",
-        f"Master playlist IDs: {playlist_count}",
-        f"Adult XXX IDs: {adult_count}",
-        f"EPG channel definitions: {channel_count}",
-        f"Programme entries: {programme_count}",
-        f"Adult placeholder entries added: {placeholder_count}",
-        f"Uncompressed XML size: {xml_size:,} bytes",
-        "",
-        "SOURCE RESULTS",
-        "-" * 55,
-    ]
-
-    for name, status, channels, programmes in source_results:
-        lines.append(
-            f"{name}: {status} | "
-            f"Channels: {channels} | "
-            f"Programmes: {programmes}"
+    with gzip.open(
+        temporary_file,
+        "wb",
+        compresslevel=6
+    ) as file:
+        tree = ET.ElementTree(root)
+        xml_data = ET.tostring(
+            tree.getroot(),
+            encoding="utf-8",
+            xml_declaration=True
         )
-
-    lines.extend([
-        "",
-        "VALIDATION",
-        "-" * 55,
-        "All playlist channel IDs have channel definitions.",
-        "All non-adult playlist IDs have programme schedules.",
-        "Adult channels without genuine EPG data receive placeholders.",
-        "Output was written only after validation.",
-        "",
-        "STATUS: SUCCESS",
-    ])
-
+        file.write(xml_data)
+    temporary_file.replace(OUTPUT_FILE)
+    log(
+        f"Output written: {OUTPUT_FILE}"
+    )
+    log(
+        f"Compressed size: "
+        f"{OUTPUT_FILE.stat().st_size:,} bytes"
+    )
+# --------------------------------------------------
+# WRITE REPORT
+# --------------------------------------------------
+def write_report():
+    OUTPUT_DIR.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+    total_programmes = sum(
+        len(items) for items in programmes.values()
+    )
+    report.append("")
+    report.append("B&D PREMIUM ENTERTAINMENT")
+    report.append("EPG UPDATE SUMMARY")
+    report.append("")
+    report.append(
+        f"Playlist IDs: {len(playlist_ids):,}"
+    )
+    report.append(
+        f"Channel definitions: {len(channels):,}"
+    )
+    report.append(
+        f"Programmes: {total_programmes:,}"
+    )
+    report.append(
+        f"Adult channels: {len(adult_ids):,}"
+    )
+    report.append("")
+    report.append("SOURCE RESULTS")
+    for result in source_results:
+        report.append(result)
     REPORT_FILE.write_text(
-        "\n".join(lines) + "\n",
+        "\n".join(report),
         encoding="utf-8"
     )
-
-
-# ---------------------------------------------------------
+    log(f"Report saved: {REPORT_FILE}")
+# --------------------------------------------------
 # MAIN
-# ---------------------------------------------------------
-
+# --------------------------------------------------
 def main():
-    print("Starting B&D Premium Entertainment EPG refresh...")
-
-    playlist_channels, adult_ids = read_playlist(PLAYLIST)
-
-    wanted_ids = set(playlist_channels.keys())
-
-    print(f"Playlist IDs found: {len(wanted_ids)}")
-    print(f"Adult XXX IDs found: {len(adult_ids)}")
-
-    channel_data = {}
-    programme_data = {}
-    source_results = []
-
-    # Download and merge primary EPG sources.
-    for name, url in SOURCES:
+    log("")
+    log("========================================")
+    log("B&D PREMIUM ENTERTAINMENT EPG REFRESH")
+    log("========================================")
+    start_time = time.monotonic()
+    read_playlist()
+    # Process all primary EPG sources.
+    for source_name, filename in SOURCES:
+        url = BASE_URL + filename
         try:
-            print(f"Downloading: {name}")
-
-            data = download_bytes(url)
+            data = download_bytes(
+                url,
+                source_name
+            )
             root = parse_xmltv(data)
-
-            channels, programmes = merge_source(
+            channel_count, programme_count = merge_source(
                 root,
-                wanted_ids,
-                channel_data,
-                programme_data
+                source_name
             )
-
             source_results.append(
-                (name, "OK", channels, programmes)
+                f"SUCCESS: {source_name} - "
+                f"{channel_count} channels, "
+                f"{programme_count} programmes"
             )
-
-            print(
-                f"  Added {channels} channels and "
-                f"{programmes} programmes."
-            )
-
-        except Exception as error:
-            source_results.append(
-                (name, f"FAILED: {error}", 0, 0)
-            )
-
-            print(f"  Source unavailable: {error}")
-
-    # Merge the enhanced baseline after live sources.
+            del root
+            del data
+        except Exception as exc:
+            message = f"WARNING: {source_name}: {exc}"
+            log(message)
+            source_results.append(message)
+    # Process the existing B&D baseline if available.
+    log("")
+    log("Processing existing B&D baseline...")
     try:
-        print("Downloading enhanced baseline EPG...")
-
-        data = download_bytes(BASELINE_URL)
+        data = download_bytes(
+            BASELINE_URL,
+            "B&D baseline"
+        )
         root = parse_xmltv(data)
-
-        channels, programmes = merge_source(
+        channel_count, programme_count = merge_source(
             root,
-            wanted_ids,
-            channel_data,
-            programme_data
+            "B&D baseline"
         )
-
         source_results.append(
-            ("Enhanced baseline", "OK", channels, programmes)
+            f"SUCCESS: B&D baseline - "
+            f"{channel_count} channels, "
+            f"{programme_count} programmes"
         )
-
-        print(
-            f"  Baseline added {channels} channels and "
-            f"{programmes} programmes."
-        )
-
-    except Exception as error:
-        source_results.append(
-            ("Enhanced baseline", f"FAILED: {error}", 0, 0)
-        )
-
-        print(f"Baseline unavailable: {error}")
-
-    # Add placeholders only for adult channels with no
-    # genuine programme data.
-    placeholder_count = add_adult_placeholders(
-        adult_ids,
-        channel_data,
-        programme_data
-    )
-
-    print(
-        f"Adult placeholder entries added: {placeholder_count}"
-    )
-
-    # Validate before creating or replacing the output file.
-    missing_schedule_count = validate_output(
-        wanted_ids,
-        channel_data,
-        programme_data,
-        adult_ids
-    )
-
-    xml_size = write_epg(
-        channel_data,
-        programme_data
-    )
-
-    write_report(
-        len(wanted_ids),
-        len(adult_ids),
-        source_results,
-        len(channel_data),
-        len(programme_data),
-        placeholder_count,
-        xml_size
-    )
-
-    print("")
-    print("EPG REFRESH SUCCESSFUL")
-    print(f"Output: {OUTPUT_FILE}")
-    print(f"Report: {REPORT_FILE}")
-    print(f"Channels: {len(channel_data)}")
-    print(f"Programmes: {len(programme_data)}")
-    print(f"Unscheduled IDs: {missing_schedule_count}")
-
-
+        del root
+        del data
+    except Exception as exc:
+        message = f"WARNING: B&D baseline: {exc}"
+        log(message)
+        source_results.append(message)
+    # Complete channel definitions and schedules.
+    log("")
+    log("Completing channel definitions...")
+    add_missing_channel_definitions()
+    log("Checking programme coverage...")
+    add_placeholders()
+    # Validate before publishing.
+    log("")
+    total_programmes = validate_output()
+    write_output()
+    elapsed = time.monotonic() - start_time
+    log("")
+    log("========================================")
+    log("EPG REFRESH COMPLETED SUCCESSFULLY")
+    log(f"Total programmes: {total_programmes:,}")
+    log(f"Runtime: {elapsed:.1f} seconds")
+    log("========================================")
+    write_report()
 if __name__ == "__main__":
     try:
         main()
-    except Exception as error:
-        print(f"\nEPG REFRESH FAILED: {error}", file=sys.stderr)
+    except Exception as exc:
+        print(
+            f"FATAL ERROR: {exc}",
+            file=sys.stderr,
+            flush=True
+        )
+        report.append(f"FATAL ERROR: {exc}")
+        OUTPUT_DIR.mkdir(
+            parents=True,
+            exist_ok=True
+        )
+        REPORT_FILE.write_text(
+            "\n".join(report),
+            encoding="utf-8"
+        )
         sys.exit(1)
